@@ -23,6 +23,36 @@ The models exported by this tool aren't as detailed as the official HeroForge do
 
 ![HeroForge Exporter Widget](./ss.png)
 
+## STL surface detail
+
+Fine details (engravings, leaves, fabric) only exist in HeroForge's normal maps, not in its meshes. Set **Surface detail** to High to round the meshes and sculpt those details into the STL. The export can take half a minute, during which the page does not respond, and the file is much larger.
+
+## Run locally
+
+To test your own changes without publishing them:
+
+1. Install the dependencies, build the script and serve it (`npm` works too):
+
+```bash
+bun install
+bun run build
+bun run preview
+```
+
+2. Open [HeroForge](https://www.heroforge.com/) and paste this code into the console, using the port shown by `preview`:
+
+```javascript
+(() => {
+  const script = document.createElement('script');
+  script.src = 'http://localhost:4173/hfe.js?v=' + Date.now();
+  document.head.appendChild(script);
+})();
+```
+
+If your browser asks to let the site access your local network or device, allow it.
+
+After a change, run the build again, reload the HeroForge page and paste the code again. Use `preview` rather than `dev`: the dev server does not produce `hfe.js`.
+
 ## Disclaimer
 
 - This tool is not affiliated with or endorsed by HeroForge. Please respect HeroForge's terms of service and intellectual property rights.

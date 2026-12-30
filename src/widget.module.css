@@ -20,10 +20,9 @@
   display: block;
   position: fixed;
   z-index: 9999;
-  top: calc(100dvh - 25px);
+  bottom: 25px;
   left: 25px;
-  width: 128px;
-  height: 258px;
+  width: 192px;
   max-height: 48px;
   overflow: hidden;
   background-color: #0003;
@@ -41,7 +40,8 @@
 }
 
 .root.open {
-  max-height: 258px;
+  max-height: calc(100dvh - 50px);
+  overflow-y: auto;
 }
 
 .header {
@@ -119,6 +119,11 @@
   color: #fff;
   box-sizing: border-box;
   outline: none;
+}
+
+.input > option {
+  background-color: #2b2533;
+  color: #fff;
 }
 
 .checkbox {
