@@ -36,6 +36,32 @@ The **Separate base** option only applies to STL. GLB files can be large because
 
 In Blender, use **File > Import > glTF 2.0**, then switch the viewport to **Material Preview** or **Rendered** to see the materials. Lighting and iris depth will not exactly match the HeroForge preview.
 
+## Run locally
+
+To test your own changes without publishing them:
+
+1. Install the dependencies, build the script and serve it (`npm` works too):
+
+```bash
+bun install
+bun run build
+bun run preview
+```
+
+2. Open [HeroForge](https://www.heroforge.com/) and paste this code into the console, using the port shown by `preview`:
+
+```javascript
+(() => {
+  const script = document.createElement('script');
+  script.src = 'http://localhost:4173/hfe.js?v=' + Date.now();
+  document.head.appendChild(script);
+})();
+```
+
+If your browser asks to let the site access your local network or device, allow it.
+
+After a change, run the build again, reload the HeroForge page and paste the code again. Use `preview` rather than `dev`: the dev server does not produce `hfe.js`.
+
 ## Disclaimer
 
 - This tool is not affiliated with or endorsed by HeroForge. Please respect HeroForge's terms of service and intellectual property rights.
