@@ -9,6 +9,8 @@
  *   2. Or paste the compiled JS version directly
  */
 
+import { type MapSource, heroForgeSurface } from './heroforge-materials'
+
 // ============================================================
 // Type Declarations for HeroForge/RenderKit globals
 // ============================================================
@@ -401,9 +403,6 @@ function skinVertexWithPosition(mesh: Mesh, vertexIndex: number, x: number, y: n
     skinned.applyMatrix4(mesh.bindMatrixInverse)
   }
 
-  // Skinning returns a vertex in mesh-local coordinates. Match the regular
-  // mesh path by applying the world transform before exporting it.
-  skinned.applyMatrix4(mesh.matrixWorld)
   return skinned
 }
 
@@ -453,7 +452,7 @@ function isBaseMesh(slotName: string | undefined, meshName: string | undefined):
 /**
  * Check if a mesh should be included in export
  */
-function shouldIncludeMesh(mesh: Mesh, slotName: string | undefined): boolean {
+function shouldIncludeMesh(mesh: Mesh, slotName: string | undefined, format: 'stl' | 'glb'): boolean {
   if (!mesh || !mesh.geometry) return false
   if (!mesh.visible) return false
   if (slotName?.startsWith('_')) return false
@@ -463,6 +462,11 @@ function shouldIncludeMesh(mesh: Mesh, slotName: string | undefined): boolean {
   if (!posAttr || posAttr.count < 3) return false
 
   if (mesh.geometry.type === 'PlaneBufferGeometry' || mesh.geometry.type === 'PlaneGeometry') {
+    return false
+  }
+
+  // Primitive boxes are scene helpers (environment). GLB only, so STL output is unchanged.
+  if (format === 'glb' && (mesh.geometry.type === 'BoxBufferGeometry' || mesh.geometry.type === 'BoxGeometry')) {
     return false
   }
 
@@ -494,7 +498,7 @@ function shouldIncludeMesh(mesh: Mesh, slotName: string | undefined): boolean {
 /**
  * Collect all visible meshes, separated into character and base meshes
  */
-function collectMeshes(): CollectedMeshes {
+function collectMeshes(format: 'stl' | 'glb'): CollectedMeshes {
   const characterMeshes: Mesh[] = []
   const baseMeshes: Mesh[] = []
   const display = CK.activeDisplay
@@ -506,7 +510,7 @@ function collectMeshes(): CollectedMeshes {
 
   function collectRecursive(object: Mesh, slotName: string | undefined): void {
     if (!object) return
-    if ((object.isMesh || object.isSkinnedMesh) && shouldIncludeMesh(object, slotName)) {
+    if ((object.isMesh || object.isSkinnedMesh) && shouldIncludeMesh(object, slotName, format)) {
       if (isBaseMesh(slotName, object.name)) {
         baseMeshes.push(object)
       } else {
@@ -784,9 +788,63 @@ interface GLTFMeshData {
   mesh: Mesh
   positions: number[]
   indices: number[]
+  groups: Array<{ start: number; count: number; materialIndex?: number }>
   uvs?: number[]
+  meshUvs?: number[]
   colors?: number[]
   normals: number[]
+}
+
+/**
+ * Drop out-of-range triangles (environment geometry, broken vertices), as the STL
+ * export does, along with the vertices that nothing references anymore.
+ */
+function removeInvalidGeometry(data: GLTFMeshData): GLTFMeshData {
+  const remap = new Map<number, number>()
+  const positions: number[] = []
+  const uvs: number[] = []
+  const meshUvs: number[] = []
+  const colors: number[] = []
+  const indices: number[] = []
+  const groups: GLTFMeshData['groups'] = []
+
+  const isValidIndex = (i: number): boolean =>
+    isValidVertex({ x: data.positions[i * 3], y: data.positions[i * 3 + 1], z: data.positions[i * 3 + 2] })
+
+  const addVertex = (i: number): number => {
+    let index = remap.get(i)
+    if (index === undefined) {
+      index = remap.size
+      remap.set(i, index)
+      positions.push(...data.positions.slice(i * 3, i * 3 + 3))
+      if (data.uvs) uvs.push(...data.uvs.slice(i * 2, i * 2 + 2))
+      if (data.meshUvs) meshUvs.push(...data.meshUvs.slice(i * 2, i * 2 + 2))
+      if (data.colors) colors.push(...data.colors.slice(i * 3, i * 3 + 3))
+    }
+    return index
+  }
+
+  for (const group of data.groups) {
+    const start = indices.length
+    const end = Math.min(group.start + group.count, data.indices.length)
+    for (let i = group.start; i + 2 < end; i += 3) {
+      const triangle = data.indices.slice(i, i + 3)
+      if (triangle.every(isValidIndex)) indices.push(...triangle.map(addVertex))
+    }
+    if (indices.length > start) {
+      groups.push({ start, count: indices.length - start, materialIndex: group.materialIndex })
+    }
+  }
+
+  return {
+    ...data,
+    positions,
+    indices,
+    groups,
+    uvs: data.uvs ? uvs : undefined,
+    meshUvs: data.meshUvs ? meshUvs : undefined,
+    colors: data.colors ? colors : undefined,
+  }
 }
 
 function align4(value: number): number {
@@ -805,14 +863,6 @@ function getTextureCandidate(material: MaterialLike): unknown {
     if (record && (record.image || record.source || record.data)) return candidate
   }
 
-  const uniforms = asRecord(material.uniforms)
-  if (uniforms) {
-    for (const uniform of Object.values(uniforms)) {
-      const value = asRecord(uniform)?.value
-      const record = asRecord(value)
-      if (record && (record.image || record.source || record.data)) return value
-    }
-  }
   return undefined
 }
 
@@ -823,7 +873,10 @@ function textureImage(texture: unknown): unknown {
   return record.image ?? source?.data ?? record.data
 }
 
-async function imageToBytes(source: unknown): Promise<{ bytes: Uint8Array; mimeType: string } | undefined> {
+async function imageToBytes(
+  source: unknown,
+  flipY = false,
+): Promise<{ bytes: Uint8Array; mimeType: string } | undefined> {
   if (source instanceof Blob) {
     return { bytes: new Uint8Array(await source.arrayBuffer()), mimeType: source.type || 'image/png' }
   }
@@ -852,6 +905,11 @@ async function imageToBytes(source: unknown): Promise<{ bytes: Uint8Array; mimeT
   canvas.height = height
   const context = canvas.getContext('2d')
   if (!context) return undefined
+  // glTF UVs start at the top-left corner: bake the three.js flipY into the image
+  if (flipY) {
+    context.translate(0, height)
+    context.scale(1, -1)
+  }
   context.drawImage(source, 0, 0, width, height)
   const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png'))
   return blob ? { bytes: new Uint8Array(await blob.arrayBuffer()), mimeType: 'image/png' } : undefined
@@ -904,7 +962,7 @@ function computeVertexNormals(positions: number[], indices: number[]): number[] 
 }
 
 async function meshesToGLB(meshes: Mesh[], scale: number): Promise<ArrayBuffer> {
-  const extracted = meshes.map((mesh): GLTFMeshData => {
+  const allMeshData = meshes.map((mesh): GLTFMeshData => {
     const geometry = mesh.geometry
     const { positions: sourcePositions, indices } = extractMeshGeometry(mesh)
     const positions: number[] = []
@@ -917,7 +975,9 @@ async function meshesToGLB(meshes: Mesh[], scale: number): Promise<ArrayBuffer> 
     const uvs = uvAttribute
       ? Array.from({ length: vertexCount }, (_, i) => [uvAttribute.getX(i), uvAttribute.getY(i)]).flat()
       : undefined
-    const colorAttribute = geometry.attributes.color
+    // HeroForge stores paint masks in the color attributes: only export real vertex colors
+    const usesVertexColors = [mesh.material].flat().some((material) => material?.vertexColors)
+    const colorAttribute = usesVertexColors ? geometry.attributes.color : undefined
     const colors = colorAttribute
       ? Array.from({ length: vertexCount }, (_, i) => [
           colorAttribute.getX(i),
@@ -925,23 +985,39 @@ async function meshesToGLB(meshes: Mesh[], scale: number): Promise<ArrayBuffer> 
           colorAttribute.getZ(i),
         ]).flat()
       : undefined
-    return { mesh, positions, indices: indexList, uvs, colors, normals: [] }
+    // Like three.js, only honor groups when the mesh has a material array
+    const groups =
+      Array.isArray(mesh.material) && geometry.groups?.length
+        ? geometry.groups
+        : [{ start: 0, count: indexList.length, materialIndex: 0 }]
+    // HeroForge parts: TEXCOORD_0 addresses the shared atlases, TEXCOORD_1 the part's own maps
+    const surface = heroForgeSurface([mesh.material].flat()[0])
+    let meshUvs: number[] | undefined
+    if (uvs && surface) {
+      meshUvs = uvs.map((value, i) => (i % 2 ? 1 - value : value))
+      const { x, y, z, w } = surface.region ?? { x: 0, y: 0, z: 1, w: 1 }
+      for (let i = 0; i < uvs.length; i += 2) {
+        uvs[i] = uvs[i] * z + x
+        uvs[i + 1] = 1 - (uvs[i + 1] * w + y)
+      }
+    }
+    return removeInvalidGeometry({ mesh, positions, indices: indexList, groups, uvs, meshUvs, colors, normals: [] })
   })
-
-  let minZ = Number.POSITIVE_INFINITY
+  const extracted = allMeshData.filter((item) => item.indices.length > 0)
+  if (extracted.length === 0) throw new Error('No valid geometry to export.')
+  // glTF is Y-up, like the HeroForge scene: no axis swap (unlike STL)
+  let minY = Number.POSITIVE_INFINITY
   for (const item of extracted) {
     for (let i = 0; i < item.positions.length; i += 3) {
-      const oldY = item.positions[i + 1]
-      const oldZ = item.positions[i + 2]
       item.positions[i] *= scale
-      item.positions[i + 1] = -oldZ * scale
-      item.positions[i + 2] = oldY * scale
-      minZ = Math.min(minZ, item.positions[i + 2])
+      item.positions[i + 1] *= scale
+      item.positions[i + 2] *= scale
+      minY = Math.min(minY, item.positions[i + 1])
     }
   }
-  const zOffset = Number.isFinite(minZ) ? -minZ + 2.5 : 0
+  const yOffset = -minY + 2.5
   for (const item of extracted) {
-    for (let i = 2; i < item.positions.length; i += 3) item.positions[i] += zOffset
+    for (let i = 1; i < item.positions.length; i += 3) item.positions[i] += yOffset
     item.normals = computeVertexNormals(item.positions, item.indices)
   }
 
@@ -954,7 +1030,7 @@ async function meshesToGLB(meshes: Mesh[], scale: number): Promise<ArrayBuffer> 
   const samplers: Array<Record<string, unknown>> = []
   const gltfMeshes: Array<Record<string, unknown>> = []
   const nodes: Array<Record<string, unknown>> = []
-  const textureCache = new Map<unknown, number>()
+  const textureCache = new Map<unknown, number | undefined>()
   let inaccessibleTextureCount = 0
   let binaryLength = 0
   const bufferLength = () => binaryLength
@@ -999,7 +1075,7 @@ async function meshesToGLB(meshes: Mesh[], scale: number): Promise<ArrayBuffer> 
   const addIndexAccessor = (values: number[]): number => {
     let max = 0
     for (const value of values) max = Math.max(max, value)
-    const componentType = max <= 65535 ? 5123 : 5125
+    const componentType = max < 65535 ? 5123 : 5125
     const bytes = new Uint8Array(values.length * (componentType === 5123 ? 2 : 4))
     const view = new DataView(bytes.buffer)
     values.forEach((value, index) => {
@@ -1011,33 +1087,50 @@ async function meshesToGLB(meshes: Mesh[], scale: number): Promise<ArrayBuffer> 
     return accessors.length - 1
   }
 
-  const getMaterialIndex = async (sourceMaterial: MaterialLike | undefined): Promise<number> => {
-    const material = sourceMaterial ?? {}
-    const pbr: Record<string, unknown> = {
-      baseColorFactor: materialColor(material),
-      metallicFactor: typeof material.metalness === 'number' ? material.metalness : 0,
-      roughnessFactor: typeof material.roughness === 'number' ? material.roughness : 0.8,
-    }
-    const texture = getTextureCandidate(material)
-    if (texture && !textureCache.has(texture)) {
+  const addTexture = (bytes: Uint8Array, mimeType: string): number => {
+    const imageView = addBytes(bytes)
+    images.push({ bufferView: imageView, mimeType, name: 'HeroForge texture' })
+    textures.push({ sampler: 0, source: images.length - 1 })
+    if (samplers.length === 0) samplers.push({ magFilter: 9729, minFilter: 9987, wrapS: 10497, wrapT: 10497 })
+    return textures.length - 1
+  }
+
+  // Read each source once, including the ones that fail
+  const cachedTexture = async (
+    key: unknown,
+    load: () => Promise<{ bytes: Uint8Array; mimeType: string } | undefined>,
+  ): Promise<number | undefined> => {
+    if (!textureCache.has(key)) {
+      let index: number | undefined
       try {
-        const image = await imageToBytes(textureImage(texture))
-        if (image) {
-          const imageView = addBytes(image.bytes)
-          images.push({ bufferView: imageView, mimeType: image.mimeType, name: 'HeroForge texture' })
-          textures.push({ sampler: 0, source: images.length - 1 })
-          if (samplers.length === 0) samplers.push({ magFilter: 9729, minFilter: 9987, wrapS: 10497, wrapT: 10497 })
-          textureCache.set(texture, textures.length - 1)
-        } else {
-          inaccessibleTextureCount++
-        }
+        const image = await load()
+        if (image) index = addTexture(image.bytes, image.mimeType)
       } catch (error) {
-        inaccessibleTextureCount++
-        console.warn('Could not read a HeroForge texture; exporting its material color instead.', error)
+        console.warn('Could not read a HeroForge texture.', error)
       }
+      if (index === undefined) inaccessibleTextureCount++
+      textureCache.set(key, index)
     }
-    const textureIndex = texture ? textureCache.get(texture) : undefined
-    if (textureIndex !== undefined) pbr.baseColorTexture = { index: textureIndex }
+    return textureCache.get(key)
+  }
+
+  const mapInfo = async (map: MapSource | undefined): Promise<{ index: number; texCoord: number } | undefined> => {
+    if (!map) return undefined
+    const index = await cachedTexture(map.key, async () => {
+      const bytes = await map.load()
+      return bytes && { bytes, mimeType: 'image/png' }
+    })
+    return index === undefined ? undefined : { index, texCoord: map.texCoord }
+  }
+
+  const getMaterialIndex = async (sourceMaterial: MaterialLike | undefined, hasUVs: boolean): Promise<number> => {
+    const material = sourceMaterial ?? {}
+    const surface = heroForgeSurface(material)
+    const pbr: Record<string, unknown> = {
+      baseColorFactor: surface?.baseColorFactor ?? materialColor(material),
+      metallicFactor: surface?.metallicFactor ?? (typeof material.metalness === 'number' ? material.metalness : 0),
+      roughnessFactor: surface?.roughnessFactor ?? (typeof material.roughness === 'number' ? material.roughness : 0.8),
+    }
     const record = asRecord(material)
     const mat: Record<string, unknown> = {
       name: typeof record?.name === 'string' ? record.name : `Material ${materials.length + 1}`,
@@ -1045,26 +1138,49 @@ async function meshesToGLB(meshes: Mesh[], scale: number): Promise<ArrayBuffer> 
       alphaMode: record?.transparent === true ? 'BLEND' : 'OPAQUE',
       doubleSided: true,
     }
+
+    // A textured primitive without TEXCOORD_0 is invalid glTF
+    if (hasUVs && surface) {
+      const baseColor = await mapInfo(surface.baseColor)
+      if (baseColor) pbr.baseColorTexture = baseColor
+      const metallicRoughness = await mapInfo(surface.metallicRoughness)
+      if (metallicRoughness) pbr.metallicRoughnessTexture = metallicRoughness
+      const emissive = await mapInfo(surface.emissive)
+      if (emissive) {
+        mat.emissiveTexture = emissive
+        mat.emissiveFactor = [1, 1, 1]
+      }
+      const normal = await mapInfo(surface.normal)
+      if (normal) mat.normalTexture = normal
+      const occlusion = await mapInfo(surface.occlusion)
+      if (occlusion) mat.occlusionTexture = occlusion
+    } else if (hasUVs) {
+      const texture = getTextureCandidate(material)
+      if (texture) {
+        const flipY = asRecord(texture)?.flipY === true
+        const index = await cachedTexture(texture, () => imageToBytes(textureImage(texture), flipY))
+        if (index !== undefined) pbr.baseColorTexture = { index }
+      }
+    }
     materials.push(mat)
     return materials.length - 1
   }
 
   for (const item of extracted) {
     const sourceMaterials = Array.isArray(item.mesh.material) ? item.mesh.material : [item.mesh.material]
-    const groups = item.mesh.geometry.groups?.length
-      ? item.mesh.geometry.groups
-      : [{ start: 0, count: item.indices.length, materialIndex: 0 }]
     const primitives: Array<Record<string, unknown>> = []
     const positionAccessor = addFloatAccessor(item.positions, 'VEC3', item.positions.length / 3, true)
     const normalAccessor = addFloatAccessor(item.normals, 'VEC3', item.normals.length / 3)
     const uvAccessor = item.uvs ? addFloatAccessor(item.uvs, 'VEC2', item.uvs.length / 2) : undefined
+    const meshUvAccessor = item.meshUvs ? addFloatAccessor(item.meshUvs, 'VEC2', item.meshUvs.length / 2) : undefined
     const colorAccessor = item.colors ? addFloatAccessor(item.colors, 'VEC3', item.colors.length / 3) : undefined
-    for (const group of groups) {
+    for (const group of item.groups) {
       const groupIndices = item.indices.slice(group.start, group.start + group.count)
       const sourceMaterial = sourceMaterials[group.materialIndex ?? 0]
-      const materialIndex = await getMaterialIndex(sourceMaterial)
+      const materialIndex = await getMaterialIndex(sourceMaterial, uvAccessor !== undefined)
       const attributes: Record<string, number> = { POSITION: positionAccessor, NORMAL: normalAccessor }
       if (uvAccessor !== undefined) attributes.TEXCOORD_0 = uvAccessor
+      if (meshUvAccessor !== undefined) attributes.TEXCOORD_1 = meshUvAccessor
       if (colorAccessor !== undefined) attributes.COLOR_0 = colorAccessor
       primitives.push({ attributes, indices: addIndexAccessor(groupIndices), material: materialIndex, mode: 4 })
     }
@@ -1144,7 +1260,7 @@ export function exportCharacter(options: ExportOptions = {}): void {
     CK.scene.updateMatrixWorld(true)
   }
 
-  const { characterMeshes, baseMeshes } = collectMeshes()
+  const { characterMeshes, baseMeshes } = collectMeshes(format)
 
   if (characterMeshes.length === 0 && baseMeshes.length === 0) {
     console.error('No meshes found.')
