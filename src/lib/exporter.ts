@@ -31,6 +31,9 @@ declare const RK: {
 // Type Definitions
 // ============================================================
 
+import { heroForgeNormalMap, loadSharpNormalMap } from './normal-map'
+import { type NormalMap, addSurfaceDetail } from './surface-detail'
+
 interface Vec3 {
   x: number
   y: number
@@ -97,6 +100,7 @@ interface Mesh {
   bindMatrixInverse?: Matrix4
   morphTargetInfluences?: number[]
   children?: Mesh[]
+  material?: object | object[]
   updateMatrixWorld(force: boolean): void
 }
 
@@ -116,6 +120,8 @@ interface ExportOptions {
   filename?: string
   scale?: number
   separateBase?: boolean
+  /** Turn normal map details into geometry */
+  detail?: boolean
 }
 
 interface CollectedMeshes {
@@ -591,15 +597,47 @@ function isValidVertex(v: Vertex): boolean {
   return Math.abs(v.x) < MAX_COORD && Math.abs(v.y) < MAX_COORD && Math.abs(v.z) < MAX_COORD
 }
 
+/** Triangles sculpted from the mesh's normal map, or undefined to keep the mesh as it is */
+function detailedPositions(
+  mesh: Mesh,
+  geometry: ExtractedGeometry,
+  sharpMap: NormalMap | undefined,
+): Float64Array | undefined {
+  const uv = mesh.geometry.attributes.uv
+  if (!uv) return undefined
+  try {
+    const normalMap = sharpMap ?? heroForgeNormalMap([mesh.material].flat()[0])
+    if (!normalMap) return undefined
+    const vertexCount = geometry.positions.length / 3
+    const m = mesh.matrixWorld.elements
+    const determinant =
+      m[0] * (m[5] * m[10] - m[6] * m[9]) - m[4] * (m[1] * m[10] - m[2] * m[9]) + m[8] * (m[1] * m[6] - m[2] * m[5])
+    return addSurfaceDetail({
+      positions: geometry.positions,
+      indices: geometry.indices ?? Array.from({ length: vertexCount }, (_, i) => i),
+      uvs: Array.from({ length: vertexCount }, (_, i) => [uv.getX(i), uv.getY(i)]).flat(),
+      normalMap,
+      mirrored: determinant < 0,
+    })
+  } catch (error) {
+    console.warn(`Could not add surface detail to ${mesh.name}`, error)
+    return undefined
+  }
+}
+
 /**
  * Merge mesh geometries into triangles
  */
-function collectTriangles(meshes: Mesh[]): Triangle[] {
+function collectTriangles(meshes: Mesh[], detail?: Map<Mesh, NormalMap | undefined>): Triangle[] {
   const allTriangles: Triangle[] = []
   let skippedTriangles = 0
 
   for (const mesh of meshes) {
-    const { positions, indices } = extractMeshGeometry(mesh)
+    const geometry = extractMeshGeometry(mesh)
+    const detailed = detail ? detailedPositions(mesh, geometry, detail.get(mesh)) : undefined
+    const positions: ArrayLike<number> = detailed ?? geometry.positions
+    // Detailed triangles are not indexed
+    const indices = detailed ? null : geometry.indices
 
     const getVertex = (idx: number): Vertex => ({
       x: positions[idx * 3],
@@ -766,6 +804,12 @@ function downloadFile(buffer: ArrayBuffer, filename: string): void {
   URL.revokeObjectURL(link.href)
 }
 
+async function loadSharpNormalMaps(meshes: Mesh[]): Promise<Map<Mesh, NormalMap | undefined>> {
+  return new Map(
+    await Promise.all(meshes.map(async (mesh) => [mesh, await loadSharpNormalMap([mesh.material].flat()[0])] as const)),
+  )
+}
+
 /**
  * Main export function
  * @param options.filename - Output filename (default: 'heroforge-character')
@@ -773,7 +817,7 @@ function downloadFile(buffer: ArrayBuffer, filename: string): void {
  * @param options.separateBase - Export base and character separately in a ZIP (default: true)
  */
 export function exportCharacter(options: ExportOptions = {}): void {
-  const { filename = 'heroforge-character', scale = 10, separateBase = true } = options
+  const { filename = 'heroforge-character', scale = 10, separateBase = true, detail = false } = options
 
   console.log('Starting HeroForge character export...')
   console.log(`  Scale: ${scale}x`)
@@ -795,48 +839,64 @@ export function exportCharacter(options: ExportOptions = {}): void {
     return
   }
 
-  console.log('Applying bone transforms...')
+  const writeSTL = (detailMaps?: Map<Mesh, NormalMap | undefined>): void => {
+    console.log('Applying bone transforms...')
 
-  if (separateBase && baseMeshes.length > 0) {
-    // Export as ZIP with separate files
-    const zip = new SimpleZip()
+    if (separateBase && baseMeshes.length > 0) {
+      // Export as ZIP with separate files
+      const zip = new SimpleZip()
 
-    // Process character meshes
-    if (characterMeshes.length > 0) {
-      const charTriangles = collectTriangles(characterMeshes)
-      transformTriangles(charTriangles, scale)
-      const charSTL = trianglesToSTL(charTriangles, 'HeroForge Character')
-      zip.addFile(`${filename}-character.stl`, charSTL)
-      console.log(`Character: ${charTriangles.length} triangles`)
+      // Process character meshes
+      if (characterMeshes.length > 0) {
+        const charTriangles = collectTriangles(characterMeshes, detailMaps)
+        transformTriangles(charTriangles, scale)
+        const charSTL = trianglesToSTL(charTriangles, 'HeroForge Character')
+        zip.addFile(`${filename}-character.stl`, charSTL)
+        console.log(`Character: ${charTriangles.length} triangles`)
+      }
+
+      // Process base meshes
+      if (baseMeshes.length > 0) {
+        const baseTriangles = collectTriangles(baseMeshes, detailMaps)
+        transformTriangles(baseTriangles, scale)
+        const baseSTL = trianglesToSTL(baseTriangles, 'HeroForge Base')
+        zip.addFile(`${filename}-base.stl`, baseSTL)
+        console.log(`Base: ${baseTriangles.length} triangles`)
+      }
+
+      // Generate and download ZIP
+      const zipBuffer = zip.generate()
+      downloadFile(zipBuffer, `${filename}.zip`)
+
+      console.log(`Export complete! Downloaded ${filename}.zip`)
+    } else {
+      // Export as single STL (combine all meshes)
+      const allMeshes = [...characterMeshes, ...baseMeshes]
+      const triangles = collectTriangles(allMeshes, detailMaps)
+      transformTriangles(triangles, scale)
+
+      console.log(`Total triangles: ${triangles.length}`)
+
+      const stlBuffer = trianglesToSTL(triangles)
+      downloadFile(stlBuffer, `${filename}.stl`)
+
+      console.log(
+        `Export complete! ${triangles.length} triangles, ${(stlBuffer.byteLength / 1024 / 1024).toFixed(2)} MB`,
+      )
     }
-
-    // Process base meshes
-    if (baseMeshes.length > 0) {
-      const baseTriangles = collectTriangles(baseMeshes)
-      transformTriangles(baseTriangles, scale)
-      const baseSTL = trianglesToSTL(baseTriangles, 'HeroForge Base')
-      zip.addFile(`${filename}-base.stl`, baseSTL)
-      console.log(`Base: ${baseTriangles.length} triangles`)
-    }
-
-    // Generate and download ZIP
-    const zipBuffer = zip.generate()
-    downloadFile(zipBuffer, `${filename}.zip`)
-
-    console.log(`Export complete! Downloaded ${filename}.zip`)
-  } else {
-    // Export as single STL (combine all meshes)
-    const allMeshes = [...characterMeshes, ...baseMeshes]
-    const triangles = collectTriangles(allMeshes)
-    transformTriangles(triangles, scale)
-
-    console.log(`Total triangles: ${triangles.length}`)
-
-    const stlBuffer = trianglesToSTL(triangles)
-    downloadFile(stlBuffer, `${filename}.stl`)
-
-    console.log(`Export complete! ${triangles.length} triangles, ${(stlBuffer.byteLength / 1024 / 1024).toFixed(2)} MB`)
   }
+
+  if (detail) {
+    console.log('Adding surface detail, this can take a while...')
+    void loadSharpNormalMaps([...characterMeshes, ...baseMeshes])
+      .then(writeSTL)
+      .catch((error: unknown) => {
+        console.error('STL export failed.', error)
+      })
+    return
+  }
+
+  writeSTL()
 }
 
 // Export types for module consumers

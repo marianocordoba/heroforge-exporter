@@ -1,38 +1,15 @@
-import { createSignal, onCleanup, onMount } from 'solid-js'
+import { createSignal } from 'solid-js'
 import { exportCharacter } from './lib/exporter'
 import s from './widget.module.css'
 
 export const Widget = () => {
-  let ref!: HTMLDivElement
-
   const [open, setOpen] = createSignal(false)
   const [scale, setScale] = createSignal(1)
   const [separateBase, setSeparateBase] = createSignal(false)
   const [filename, setFilename] = createSignal('hero')
+  const [detail, setDetail] = createSignal(false)
 
-  const handleToggle = () => {
-    setOpen(!open())
-
-    if (open()) {
-      ref.style.top = `${Math.max(document.documentElement.clientHeight - 258 - 25, 25)}px`
-    } else {
-      ref.style.top = `${Math.max(document.documentElement.clientHeight - 48 - 25, 25)}px`
-    }
-  }
-
-  const fixPosition = () => {
-    ref.style.top = `${Math.max(document.documentElement.clientHeight - ref.clientHeight - 25, 25)}px`
-    ref.style.left = '25px'
-  }
-
-  onMount(() => {
-    window.addEventListener('resize', fixPosition)
-    fixPosition()
-  })
-
-  onCleanup(() => {
-    window.removeEventListener('resize', fixPosition)
-  })
+  const handleToggle = () => setOpen(!open())
 
   const handleExport = (e: Event) => {
     e.preventDefault()
@@ -41,11 +18,12 @@ export const Widget = () => {
       scale: 10 * scale(),
       filename: filename(),
       separateBase: separateBase(),
+      detail: detail(),
     })
   }
 
   return (
-    <div id="heroforge-exporter" ref={ref} class={s.root} classList={{ [s.open]: open() }}>
+    <div id="heroforge-exporter" class={s.root} classList={{ [s.open]: open() }}>
       <div class={s.header}>
         <div class={s.title}>HeroForge Exporter</div>
         <button type="button" class={s.toggle} onClick={handleToggle}>
@@ -78,6 +56,18 @@ export const Widget = () => {
             value={scale()}
             onInput={(e) => setScale(Number((e.target as HTMLInputElement).value))}
           />
+        </div>
+        <div class={s.field}>
+          <label for="detail">Surface detail</label>
+          <select
+            class={s.input}
+            id="detail"
+            value={detail() ? 'high' : 'off'}
+            onInput={(e) => setDetail((e.target as HTMLSelectElement).value === 'high')}
+          >
+            <option value="off">Off (original mesh)</option>
+            <option value="high">High (large file)</option>
+          </select>
         </div>
         <div class={s.field}>
           <label for="filename">Filename</label>
