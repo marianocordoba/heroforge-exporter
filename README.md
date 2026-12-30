@@ -23,6 +23,19 @@ STL is intended for 3D printing. GLB carries the current posed geometry, UV coor
 
 ![HeroForge Exporter Widget](./ss.png)
 
+## GLB export
+
+The GLB file contains the posed model with:
+
+- Painted colors
+- Roughness, metalness and glow
+- Normal maps and baked occlusion
+- Eyes (sclera, iris and pupil)
+
+The **Separate base** option only applies to STL. GLB files can be large because of the embedded textures: the more parts your character has, the bigger the file.
+
+In Blender, use **File > Import > glTF 2.0**, then switch the viewport to **Material Preview** or **Rendered** to see the materials. Lighting and iris depth will not exactly match the HeroForge preview.
+
 ## Disclaimer
 
 - This tool is not affiliated with or endorsed by HeroForge. Please respect HeroForge's terms of service and intellectual property rights.
